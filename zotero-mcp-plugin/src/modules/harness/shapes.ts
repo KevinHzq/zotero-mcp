@@ -12,6 +12,7 @@ export const HARNESS_TOOL_NAMES = [
   "get_item",
   "get_pdf_path",
   "add_to_collection",
+  "get_source_frontmatter",
 ] as const;
 
 export type HarnessToolName = (typeof HARNESS_TOOL_NAMES)[number];
@@ -97,6 +98,22 @@ export const HARNESS_TOOL_DEFINITIONS = [
         collection: { type: "string", description: "The collection's 8-character key or its exact name" },
       },
       required: ["itemKeys", "collection"],
+    },
+  },
+  {
+    name: "get_source_frontmatter",
+    ...readOnly,
+    description:
+      "Get a source note's bibliographic frontmatter and filename for a Zotero item, computed from the item: " +
+      "`frontmatter` holds zotero_key, doi, title, authors, year, journal and pdf, in the template's order. " +
+      "Paste it as is, never retyping a field; add design and design_note after journal, and set pdf's version. " +
+      "`filename` is the note's name, <firstauthor><year>-<zotero_key>.md. pdf.attachment_key is the PDF get_pdf_path returns.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        itemKey: { type: "string", description: "The regular item's 8-character key" },
+      },
+      required: ["itemKey"],
     },
   },
 ];
@@ -209,10 +226,142 @@ export function resolveCollection(collections: CollectionInfo[], ref: unknown): 
   );
 }
 
-/** The year in a Zotero date string, or "" (e.g. "2023-05-01", "May 2023", "2023"). */
+/** The year in a Zotero date string, or "" (e.g. "2023-05-01", "May 2023", "2023"; never one with a leading 0). */
 export function yearOf(date: unknown): string {
   if (typeof date !== "string") return "";
-  return date.match(/\b(\d{4})\b/)?.[1] ?? "";
+  return date.match(/\b([1-9]\d{3})\b/)?.[1] ?? "";
+}
+
+/** A creator as Zotero's getCreatorsJSON gives it: two-field, or single-field (`name`, e.g. an institution). */
+export interface CreatorJSON {
+  creatorType: string;
+  firstName?: string;
+  lastName?: string;
+  name?: string;
+}
+
+/**
+ * The creators a source note lists as `authors`: those of the item type's
+ * primary creator type (authors, for an article), else its editors, else its
+ * contributors, the same fallback Zotero uses for its "Creator" column.
+ */
+export function bibCreators(creators: CreatorJSON[], primaryType: string): CreatorJSON[] {
+  for (const type of [primaryType, "editor", "contributor"]) {
+    const found = creators.filter((c) => c.creatorType === type);
+    if (found.length) return found;
+  }
+  return [];
+}
+
+/** A creator as the note writes it: "Last, First", or the single-field name. */
+export function creatorName(c: CreatorJSON): string {
+  if (c.name !== undefined) return c.name.trim();
+  const last = (c.lastName ?? "").trim();
+  const first = (c.firstName ?? "").trim();
+  return last && first ? `${last}, ${first}` : last || first;
+}
+
+// Letters NFKD doesn't split into an ASCII base and a mark.
+const ASCII_FOLD: Record<string, string> = {
+  ß: "ss", ẞ: "ss", æ: "ae", Æ: "ae", œ: "oe", Œ: "oe", ø: "o", Ø: "o", ł: "l", Ł: "l",
+  đ: "d", Đ: "d", ð: "d", Ð: "d", þ: "th", Þ: "th", ı: "i", ħ: "h", Ħ: "h",
+};
+
+/** `text` in lowercase ASCII letters only: accents folded (`Müller` → `muller`), everything else dropped. */
+export function asciiLetters(text: string): string {
+  return text
+    .normalize("NFKD")
+    .replace(/[ßẞæÆœŒøØłŁđĐðÐþÞıħĦ]/g, (ch) => ASCII_FOLD[ch])
+    .toLowerCase()
+    .replace(/[^a-z]/g, "");
+}
+
+/** Used when the item has no creator, or the name has no ASCII letter. */
+export const NO_AUTHOR = "anon";
+
+/**
+ * The filename's <firstauthor>: the creator's last name in lowercase ASCII
+ * letters (`van der Berg` → `vanderberg`). For a single-field creator (an
+ * institution) the first word's letters, at most 20.
+ */
+export function filenameAuthor(c: CreatorJSON | undefined): string {
+  if (!c) return NO_AUTHOR;
+  const slug =
+    c.name !== undefined
+      ? asciiLetters(c.name.trim().split(/\s+/)[0] ?? "").slice(0, 20)
+      : asciiLetters(c.lastName || c.firstName || "");
+  return slug || NO_AUTHOR;
+}
+
+/**
+ * A YAML double-quoted string. JSON's escapes are YAML's, but JSON leaves DEL,
+ * C1 controls, line/paragraph separators and noncharacters raw, which YAML
+ * rejects or reads as line breaks; those are escaped too.
+ */
+function yamlQuoted(value: string): string {
+  return JSON.stringify(value).replace(
+    /[\u007f-\u009f\u2028\u2029\ufeff\ufffe\uffff]/g,
+    (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`,
+  );
+}
+
+/** Plain when that is unambiguous YAML for this string; otherwise double-quoted. */
+export function yamlScalar(value: string | null): string {
+  if (value === null || value === "") return "null";
+  const plain =
+    /^\p{L}(?:[\p{L}\p{N} .,()'\/\-–]*[\p{L}\p{N}.)])?$/u.test(value) &&
+    !/^(?:null|true|false|yes|no|on|off|y|n)$/i.test(value);
+  const doi = /^10\.\d{4,9}\/[A-Za-z0-9._\-()\/;<>]+$/.test(value);
+  return plain || doi ? value : yamlQuoted(value);
+}
+
+/** A Zotero key, quoted when YAML could read it as anything but a string (`23456789`, `234567E2`). */
+export function yamlKey(key: string | null): string {
+  if (key === null || key === "") return "null";
+  const plain =
+    /^[A-Za-z0-9]+$/.test(key) &&
+    /[A-Za-z]/.test(key) &&
+    !/^\d*[eE]\d+$/.test(key) &&
+    !/^0[xob]/i.test(key) &&
+    !/^(?:null|true|false|yes|no|on|off|y|n)$/i.test(key);
+  return plain ? key : yamlQuoted(key);
+}
+
+export interface SourceItem {
+  key: string;
+  doi: string | null;
+  title: string;
+  creators: CreatorJSON[];
+  /** The item type's primary creator type, e.g. "author". */
+  primaryCreatorType: string;
+  /** Zotero's `date` field. */
+  date: string;
+  journal: string;
+  /** The PDF page cites point into: get_pdf_path's choice, or null. */
+  pdfAttachmentKey: string | null;
+}
+
+/**
+ * A source note's bibliographic frontmatter lines (the template's order) and
+ * its filename. The year comes from one value, so the two always agree: the
+ * date's year, or `nd` in the filename and `year: null` without one.
+ */
+export function sourceFrontmatter(item: SourceItem): { filename: string; frontmatter: string } {
+  const authors = bibCreators(item.creators, item.primaryCreatorType).filter((c) => creatorName(c));
+  const year = yearOf(item.date);
+  const filename = `${filenameAuthor(authors[0])}${year || "nd"}-${item.key}.md`;
+  const names = authors.map(creatorName);
+  const lines = [
+    `zotero_key: ${yamlKey(item.key)}`,
+    `doi: ${yamlScalar(item.doi)}`,
+    `title: ${yamlScalar(item.title.trim())}`,
+    names.length ? "authors:" : "authors: []",
+    ...names.map((n) => `  - ${yamlScalar(n)}`),
+    `year: ${year || "null"}`,
+    `journal: ${yamlScalar(item.journal.trim())}`,
+    `pdf: {attachment_key: ${yamlKey(item.pdfAttachmentKey)}, version: null}`,
+  ];
+  return { filename, frontmatter: lines.join("\n") + "\n" };
 }
 
 /** Coerces the `itemKeys` argument (an array, or one key or a JSON array as a string) to keys. */

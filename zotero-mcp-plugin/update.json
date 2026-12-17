@@ -3,8 +3,8 @@
     "zotero-research-harness@kevinhzq.github.io": {
       "updates": [
         {
-          "version": "0.1.0",
-          "update_link": "https://github.com/KevinHzq/zotero-mcp/releases/download/harness-v0.1.0/zotero-mcp-research-harness.xpi",
+          "version": "0.2.0",
+          "update_link": "https://github.com/KevinHzq/zotero-mcp/releases/download/harness-v0.2.0/zotero-mcp-research-harness.xpi",
           "applications": {
             "zotero": {
               "strict_min_version": "9.999",

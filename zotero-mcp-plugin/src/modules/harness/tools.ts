@@ -1,5 +1,5 @@
 /**
- * The research harness's five Zotero tools, run inside Zotero. Tool
+ * The research harness's Zotero tools, run inside Zotero. Tool
  * definitions and pure helpers live in ./shapes; this file only talks to
  * Zotero. Everything works on the user's own library.
  */
@@ -11,6 +11,7 @@ import {
   itemDoi,
   normalizeDoi,
   resolveCollection,
+  sourceFrontmatter,
   toolResult,
   yearOf,
   type CollectionInfo,
@@ -226,6 +227,44 @@ async function getPdfPath(args: any) {
   };
 }
 
+/** A field or its type-specific equivalent (a case's caseName for title, a patent's issueDate for date). */
+function mappedField(item: any, name: string, unformatted = false): string {
+  try {
+    return item.getField(name, unformatted, true) || "";
+  } catch {
+    return "";
+  }
+}
+
+/** The venue a source note calls `journal`: the publication title or its equivalent for the item type. */
+function venue(item: any): string {
+  // Base-mapped: proceedingsTitle, bookTitle etc. map to publicationTitle.
+  return mappedField(item, "publicationTitle") || mappedField(item, "repository");
+}
+
+async function getSourceFrontmatter(args: any) {
+  const item = await itemByKey(args?.itemKey);
+  if (!item.isRegularItem()) throw new ToolError(`${item.key} is an attachment or note, not a regular item.`);
+  const primaryID = Zotero.CreatorTypes.getPrimaryIDForType(item.itemTypeID);
+  const pdf = (await rankedPdfs(item)).find((p) => p.path !== null) ?? null;
+  return {
+    itemKey: item.key,
+    ...sourceFrontmatter({
+      key: item.key,
+      doi: itemDoi(field(item, "DOI"), field(item, "extra")),
+      title: mappedField(item, "title"),
+      creators: item.getCreatorsJSON(),
+      primaryCreatorType: primaryID ? Zotero.CreatorTypes.getName(primaryID) : "author",
+      // Unformatted, Zotero's multipart date leads with its parsed SQL date
+      // ("2023-05-01 May 1, 2023"), so yearOf reads the year Zotero parsed.
+      date: mappedField(item, "date", true),
+      journal: venue(item),
+      pdfAttachmentKey: pdf?.attachmentKey ?? null,
+    }),
+    ...(pdf ? {} : { message: "No PDF on this computer, so pdf.attachment_key is null." }),
+  };
+}
+
 function libraryCollections(): CollectionInfo[] {
   const all = (Zotero.Collections.getByLibrary(libraryID(), true) as any[]).filter((c) => !c.deleted);
   const byID = new Map(all.map((c) => [c.id, c]));
@@ -278,6 +317,7 @@ const HANDLERS: Record<HarnessToolName, (args: any) => Promise<unknown>> = {
   get_item: getItem,
   get_pdf_path: getPdfPath,
   add_to_collection: (args) => runSerializedWrite(() => addToCollection(args)),
+  get_source_frontmatter: getSourceFrontmatter,
 };
 
 /** Runs a harness tool; the MCP `tools/call` result, with `isError` set on failure. */
