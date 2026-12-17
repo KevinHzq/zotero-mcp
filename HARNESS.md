@@ -11,7 +11,7 @@ This branch, `harness`, is a fork of [cookjohn/zotero-mcp](https://github.com/co
   - `add_to_collection` never creates a collection: a missing or ambiguous one is an error, and an unknown item key adds nothing.
   - No attachment URLs are returned, because publisher links can carry signed tokens.
   - Expected failures come back as MCP tool errors (`isError: true`) with a message, not JSON-RPC errors.
-- **Its own add-on.** ID `zotero-research-harness@kevinhzq.github.io`, version 0.x, Zotero 10 only. Updates come from this branch's `update.json`, never from upstream. It serves on the same port as upstream (23120), so remove upstream's plugin before installing this one.
+- **Its own add-on.** ID `zotero-research-harness@kevinhzq.github.io`, version 0.x, Zotero 10 only. At startup it forces remote access and semantic indexing off, since upstream settings share its preference prefix. Updates come from this branch's `update.json`, never from upstream. It serves on the same port as upstream (23120), so remove upstream's plugin before installing this one.
 
 Upstream's code is otherwise left in place, unused, so upstream fixes can still be merged.
 
