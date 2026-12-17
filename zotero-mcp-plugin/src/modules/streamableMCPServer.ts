@@ -30,6 +30,8 @@ import {
   runSerializedWrite,
 } from './deferredNotifierCommitter';
 import { CitationExportService } from './citationExportService';
+import { HARNESS_TOOL_DEFINITIONS, isHarnessTool } from './harness/shapes';
+import { callHarnessTool } from './harness/tools';
 
 export interface MCPRequest {
   jsonrpc: '2.0';
@@ -70,7 +72,7 @@ export interface MCPNotification {
 export class StreamableMCPServer {
   private isInitialized: boolean = false;
   private serverInfo = {
-    name: 'zotero-integrated-mcp',
+    name: 'zotero-research-harness',
     // Follows the release version instead of a hard-coded string (#114, #118).
     version: pluginVersion,
   };
@@ -1256,49 +1258,15 @@ export class StreamableMCPServer {
   }
 
   /**
-   * Tools currently exposed to clients: semantic tools only when semantic
-   * search is enabled, write tools only when writes are enabled.
+   * Tools exposed to clients: the research harness's five, and nothing else.
+   * Upstream's other tools, its write and semantic switches, and tools other
+   * plugins register are all unreachable (see ./harness/shapes.ts).
    *
    * Single source of truth — `tools/list` and the `/mcp/status` diagnostics
    * both read it, so the advertised list cannot drift from reality (#119).
    */
   private getRuntimeTools(): any[] {
-    const tools = this.buildToolDefinitions();
-
-    // Filter out semantic tools if semantic search is disabled
-    const semanticEnabled = Zotero.Prefs.get('extensions.zotero.zotero-mcp-plugin.semantic.enabled', true);
-    const semanticTools: Record<string, true> = {
-      semantic_search: true,
-      find_similar: true,
-      semantic_status: true,
-    };
-    const filteredTools = semanticEnabled === false
-      ? tools.filter((t: any) => semanticTools[t.name] !== true)
-      : tools;
-
-    // Filter out write tools if write operations are disabled (default: disabled)
-    const writeEnabled = Zotero.Prefs.get('extensions.zotero.zotero-mcp-plugin.write.enabled', true);
-    const writeTools: Record<string, true> = {
-      write_note: true,
-      write_tag: true,
-      write_metadata: true,
-      write_item: true,
-      add_by_identifier: true,
-      trash_item: true,
-    };
-    const builtinTools = writeEnabled === true
-      ? filteredTools
-      : filteredTools.filter((t: any) => writeTools[t.name] !== true);
-
-    // Append tools registered by other Zotero plugins. Names that collide
-    // with any built-in tool (including ones hidden above) are skipped: the
-    // built-in dispatcher always wins, and duplicate names in tools/list
-    // make some MCP clients reject the whole list.
-    const builtinNames = new Set(tools.map((t: any) => t.name));
-    const externalTools = getToolRegistry()
-      .getToolDefinitions()
-      .filter((t) => !builtinNames.has(t.name));
-    return [...builtinTools, ...externalTools];
+    return HARNESS_TOOL_DEFINITIONS;
   }
 
   private handleToolsList(request: MCPRequest): MCPResponse {
@@ -1306,6 +1274,15 @@ export class StreamableMCPServer {
   }
 
   private async handleToolCall(request: MCPRequest): Promise<MCPResponse> {
+    const { name, arguments: args } = request.params ?? {};
+    if (!isHarnessTool(name)) {
+      return this.createError(request.id ?? null, -32602, `Unknown tool: ${name}`);
+    }
+    return this.createResponse(request.id ?? null, await callHarnessTool(name, args));
+  }
+
+  /** Upstream's dispatcher, kept for merges from upstream; nothing calls it. */
+  private async handleUpstreamToolCall(request: MCPRequest): Promise<MCPResponse> {
     const { name, arguments: args } = request.params;
     
     try {

@@ -7,11 +7,10 @@ export default defineConfig({
   name: pkg.config.addonName,
   id: pkg.config.addonID,
   namespace: pkg.config.addonRef,
-  updateURL: `https://github.com/cookjohn/zotero-mcp/releases/latest/download/${
-    pkg.version.includes("-") ? "update-beta.json" : "update.json"
-  }`,
+  // Releases are tagged harness-v<version>; this repo's own update.json lists only them.
+  updateURL: "https://raw.githubusercontent.com/KevinHzq/zotero-mcp/harness/zotero-mcp-plugin/update.json",
   xpiDownloadLink:
-    "https://github.com/{{owner}}/{{repo}}/releases/download/v{{version}}/{{xpiName}}.xpi",
+    "https://github.com/KevinHzq/zotero-mcp/releases/download/harness-v{{version}}/{{xpiName}}.xpi",
 
   build: {
     assets: ["addon/**/*.*"],

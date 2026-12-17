@@ -1,24 +1,24 @@
 {
   "name": "zotero-mcp-plugin",
   "type": "module",
-  "version": "1.7.0",
-  "description": "Zotero MCP Plugin",
+  "version": "0.1.0",
+  "description": "Zotero MCP plugin trimmed to the research harness tools (fork of cookjohn/zotero-mcp)",
   "config": {
-    "addonName": "Zotero MCP Plugin",
-    "addonID": "zotero-mcp-plugin@autoagent.my",
+    "addonName": "Zotero MCP (research harness)",
+    "addonID": "zotero-research-harness@kevinhzq.github.io",
     "addonRef": "zotero-mcp-plugin",
     "addonInstance": "ZoteroMCP",
     "prefsPrefix": "extensions.zotero.zotero-mcp-plugin"
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/cookjohn/zotero-mcp.git"
+    "url": "git+https://github.com/KevinHzq/zotero-mcp.git"
   },
-  "author": "cookjohn",
+  "author": "cookjohn; research harness fork by KevinHzq",
   "bugs": {
-    "url": "https://github.com/cookjohn/zotero-mcp/issues"
+    "url": "https://github.com/KevinHzq/zotero-mcp/issues"
   },
-  "homepage": "https://github.com/cookjohn/zotero-mcp#readme",
+  "homepage": "https://github.com/KevinHzq/zotero-mcp/tree/harness#readme",
   "license": "MIT",
   "scripts": {
     "start": "zotero-plugin serve",
