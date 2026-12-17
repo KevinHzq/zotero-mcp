@@ -12,6 +12,7 @@ import {
 } from "./modules/deferredNotifierCommitter";
 
 // Preference keys for semantic search settings
+const PREF_PREFIX = 'extensions.zotero.zotero-mcp-plugin';
 const PREF_SEMANTIC_ENABLED = 'extensions.zotero.zotero-mcp-plugin.semantic.enabled';
 const PREF_SEMANTIC_AUTO_UPDATE = 'extensions.zotero.zotero-mcp-plugin.semantic.autoUpdate';
 
@@ -432,6 +433,13 @@ async function onStartup() {
   // Check if this is first installation and show config prompt
   checkFirstInstallation();
 
+  // Research harness: loopback only, and no semantic indexing (it would send
+  // library text to an embedding service). Settings left by upstream's plugin
+  // share this prefix, so they are overridden here, not trusted.
+  Zotero.Prefs.set(`${PREF_PREFIX}.mcp.server.allowRemote`, false, true);
+  Zotero.Prefs.set(PREF_SEMANTIC_ENABLED, false, true);
+  Zotero.Prefs.set(PREF_SEMANTIC_AUTO_UPDATE, false, true);
+
   // 启动HTTP服务器
   try {
     const port = serverPreferences.getPort();
@@ -488,9 +496,7 @@ async function onStartup() {
   );
   ztoolkit.log("[MCP Plugin] [STARTUP] Main windows loaded");
 
-  // Register item notifier for auto-update semantic index
-  registerItemNotifier();
-  ztoolkit.log("[MCP Plugin] [STARTUP] Item notifier registered");
+  // Research harness: the item notifier only feeds the semantic index, which is off.
 
   addon.data.initialized = true;
   ztoolkit.log("[MCP Plugin] ======== STARTUP COMPLETE ========");
@@ -513,7 +519,7 @@ async function onMainWindowLoad(win: _ZoteroTypes.MainWindow): Promise<void> {
   );
 
   // Register context menu for semantic indexing
-  registerSemanticIndexMenu(win);
+  // Research harness: no semantic index menus; semantic indexing is off.
 
   // Register semantic index status column
   registerSemanticIndexColumn();

@@ -232,20 +232,9 @@ class ServerPreferences {
     }
   }
 
+  /** Research harness: always loopback. The server has no authentication. */
   public isRemoteAccessAllowed(): boolean {
-    const DEFAULT_ALLOW_REMOTE = false;
-    try {
-      const allowRemote = Zotero.Prefs.get(MCP_SERVER_ALLOW_REMOTE, true);
-
-      if (allowRemote === undefined || allowRemote === null) {
-        return DEFAULT_ALLOW_REMOTE;
-      }
-
-      return Boolean(allowRemote);
-    } catch (error) {
-      ztoolkit.log(`[ServerPreferences] Error getting allow remote status: ${error}. Using default: ${DEFAULT_ALLOW_REMOTE}`);
-      return DEFAULT_ALLOW_REMOTE;
-    }
+    return false;
   }
 
   public addObserver(observer: PreferenceObserver): void {

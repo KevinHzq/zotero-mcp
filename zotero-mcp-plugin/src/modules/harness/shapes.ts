@@ -103,14 +103,41 @@ export const HARNESS_TOOL_DEFINITIONS = [
 
 const DOI_PATTERN = /10\.\d{4,9}\/\S+/;
 
+/** Drops trailing sentence punctuation, and a closing bracket only when it is unbalanced. */
+function trimDoiEnd(doi: string): string {
+  let out = doi;
+  for (;;) {
+    const last = out.at(-1) ?? "";
+    if (/[.,;:"']/.test(last)) {
+      out = out.slice(0, -1);
+      continue;
+    }
+    const open = { ")": "(", "]": "[", "}": "{", ">": "<" }[last];
+    if (open && out.split(open).length <= out.split(last).length - 1) {
+      out = out.slice(0, -1);
+      continue;
+    }
+    return out;
+  }
+}
+
 /**
  * The DOI in `input`, lower-cased for comparison (DOIs are case-insensitive),
  * or null if there is none. Accepts a bare DOI, `doi:` prefixes and doi.org
- * URLs; trailing sentence punctuation is dropped.
+ * URLs (their query and fragment dropped); trailing sentence punctuation and
+ * unbalanced closing brackets are dropped.
  */
 export function normalizeDoi(input: unknown): string | null {
   if (typeof input !== "string") return null;
   let text = input.trim();
+  if (/^https?:\/\//i.test(text)) {
+    try {
+      const url = new URL(text);
+      text = url.pathname;
+    } catch {
+      // not a URL after all
+    }
+  }
   try {
     text = decodeURIComponent(text);
   } catch {
@@ -118,7 +145,8 @@ export function normalizeDoi(input: unknown): string | null {
   }
   const match = text.match(DOI_PATTERN);
   if (!match) return null;
-  return match[0].replace(/[.,;:)\]}>"']+$/, "").toLowerCase();
+  const doi = trimDoiEnd(match[0]);
+  return doi.length > match[0].indexOf("/") + 1 ? doi.toLowerCase() : null;
 }
 
 /**
@@ -129,16 +157,16 @@ export function idsFromExtra(extra: unknown): { DOI?: string; PMID?: string; PMC
   const ids: { DOI?: string; PMID?: string; PMCID?: string } = {};
   if (typeof extra !== "string") return ids;
   for (const line of extra.split(/\r?\n/)) {
-    const m = line.match(/^\s*(DOI|PMID|PMCID)\s*:\s*(\S+)\s*$/i);
+    const m = line.match(/^\s*(DOI|PMID|PMCID)\s*:\s*(\S+)/i);
     if (!m) continue;
     const key = m[1].toUpperCase() as "DOI" | "PMID" | "PMCID";
     if (ids[key]) continue;
     if (key === "DOI") {
-      const doi = normalizeDoi(m[2]);
+      const doi = normalizeDoi(line.slice(line.indexOf(":") + 1));
       if (doi) ids.DOI = doi;
     } else if (key === "PMCID") {
       ids.PMCID = m[2].toUpperCase().startsWith("PMC") ? m[2].toUpperCase() : `PMC${m[2]}`;
-    } else {
+    } else if (/^\d+$/.test(m[2])) {
       ids.PMID = m[2];
     }
   }

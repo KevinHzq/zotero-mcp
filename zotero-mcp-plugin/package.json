@@ -7,7 +7,7 @@
     "addonName": "Zotero MCP (research harness)",
     "addonID": "zotero-research-harness@kevinhzq.github.io",
     "addonRef": "zotero-mcp-plugin",
-    "addonInstance": "ZoteroMCP",
+    "addonInstance": "ZoteroMCPHarness",
     "prefsPrefix": "extensions.zotero.zotero-mcp-plugin"
   },
   "repository": {

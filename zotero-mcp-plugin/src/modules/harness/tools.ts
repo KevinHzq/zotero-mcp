@@ -34,7 +34,10 @@ function field(item: any, name: string): string {
 async function itemByKey(key: unknown): Promise<any> {
   if (typeof key !== "string" || !key.trim()) throw new ToolError("itemKey is required");
   const item = await Zotero.Items.getByLibraryAndKeyAsync(libraryID(), key.trim());
-  if (!item || item.deleted) throw new ToolError(`No item with key ${key.trim()} in the library (trash excluded).`);
+  // Trashing an item leaves its attachments' own `deleted` false, so check the parent too.
+  if (!item || item.deleted || item.parentItem?.deleted) {
+    throw new ToolError(`No item with key ${key.trim()} in the library (trash excluded).`);
+  }
   return item;
 }
 
@@ -86,7 +89,7 @@ async function itemsWithDoi(doi: string): Promise<any[]> {
 }
 
 async function searchLibrary(args: any) {
-  const hasDoi = args?.doi !== undefined && args?.doi !== "";
+  const hasDoi = args?.doi !== undefined && args?.doi !== null && String(args.doi).trim() !== "";
   const hasQ = typeof args?.q === "string" && args.q.trim() !== "";
   if (hasDoi === hasQ) throw new ToolError("Give exactly one of doi or q.");
   if (hasDoi) {
@@ -251,17 +254,21 @@ async function addToCollection(args: any) {
     throw new ToolError(`Nothing was added: no regular item with key ${notFound.join(", ")} (trash excluded).`);
   }
 
-  const added = [];
-  const alreadyIn = [];
-  for (const item of items) {
-    if (item.inCollection(collection.id)) {
-      alreadyIn.push(item.key);
-      continue;
+  const added: string[] = [];
+  const alreadyIn: string[] = [];
+  const toAdd = items.filter((item) => {
+    if (!item.inCollection(collection.id)) return true;
+    alreadyIn.push(item.key);
+    return false;
+  });
+  // One transaction: all of them are added or none.
+  await Zotero.DB.executeTransaction(async () => {
+    for (const item of toAdd) {
+      item.addToCollection(collection.id);
+      await item.save();
     }
-    item.addToCollection(collection.id);
-    await item.saveTx();
-    added.push(item.key);
-  }
+  });
+  added.push(...toAdd.map((item) => item.key));
   return { collection: { key: target.key, name: target.name, path: target.path }, added, alreadyIn };
 }
 

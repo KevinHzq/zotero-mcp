@@ -1,4 +1,5 @@
 import { expect } from "chai";
+import { readFileSync } from "node:fs";
 import {
   HARNESS_TOOL_DEFINITIONS,
   HARNESS_TOOL_NAMES,
@@ -48,8 +49,19 @@ describe("normalizeDoi", function () {
     expect(normalizeDoi("(10.1000/xyz123)")).to.equal("10.1000/xyz123");
   });
 
-  it("keeps parentheses inside a DOI", function () {
+  it("keeps parentheses inside a DOI, even at the end", function () {
     expect(normalizeDoi("10.1016/S0140-6736(20)30183-5")).to.equal("10.1016/s0140-6736(20)30183-5");
+    expect(normalizeDoi("10.1000/abc(2)")).to.equal("10.1000/abc(2)");
+    expect(normalizeDoi("(see 10.1000/abc(2))")).to.equal("10.1000/abc(2)");
+  });
+
+  it("drops a doi.org URL's query and fragment", function () {
+    expect(normalizeDoi("https://doi.org/10.1038/nature12373?utm_source=email")).to.equal("10.1038/nature12373");
+    expect(normalizeDoi("https://doi.org/10.1038/nature12373#refs")).to.equal("10.1038/nature12373");
+  });
+
+  it("needs a suffix after the slash", function () {
+    expect(normalizeDoi("10.1000/.")).to.equal(null);
   });
 
   it("returns null for anything without a DOI", function () {
@@ -71,6 +83,11 @@ describe("idsFromExtra", function () {
 
   it("adds the PMC prefix and keeps the first of repeated keys", function () {
     expect(idsFromExtra("PMCID: 6712345\nPMID: 1\nPMID: 2")).to.deep.equal({ PMCID: "PMC6712345", PMID: "1" });
+  });
+
+  it("reads a DOI line with a prefix or a trailing note, and skips a non-numeric PMID", function () {
+    expect(idsFromExtra("DOI: doi:10.1000/X\nPMID: pending")).to.deep.equal({ DOI: "10.1000/x" });
+    expect(idsFromExtra("DOI: 10.1000/x (publisher)")).to.deep.equal({ DOI: "10.1000/x" });
   });
 
   it("ignores other lines and non-strings", function () {
@@ -140,5 +157,30 @@ describe("toolResult", function () {
   it("wraps JSON as text, flagging errors", function () {
     expect(toolResult({ a: 1 })).to.deep.equal({ content: [{ type: "text", text: '{\n  "a": 1\n}' }] });
     expect(toolResult({ error: "x" }, true).isError).to.equal(true);
+  });
+});
+
+// StreamableMCPServer can't load under plain Node (Gecko imports), so this
+// guards the routing by its source: an upstream merge that brings back the
+// old dispatcher or tool list fails here.
+describe("MCP server routing", function () {
+  const source = readFileSync(new URL("../src/modules/streamableMCPServer.ts", import.meta.url), "utf8");
+  const body = (name: string) => {
+    const start = source.indexOf(`  private ${name}(`);
+    const asyncStart = source.indexOf(`  private async ${name}(`);
+    const at = start >= 0 ? start : asyncStart;
+    expect(at, name).to.be.greaterThan(-1);
+    return source.slice(at, source.indexOf("\n  }\n", at));
+  };
+
+  it("lists only the harness tools", function () {
+    expect(body("getRuntimeTools").replace(/\s+/g, " ")).to.match(/\{ return HARNESS_TOOL_DEFINITIONS;$/);
+  });
+
+  it("calls only the harness tools", function () {
+    const call = body("handleToolCall");
+    expect(call).to.match(/if \(!isHarnessTool\(name\)\) \{\s+return this\.createError\(request\.id \?\? null, -32602/);
+    expect(call).to.match(/return this\.createResponse\(request\.id \?\? null, await callHarnessTool\(name, args\)\);/);
+    expect(call).not.to.match(/getToolRegistry|switch \(name\)/);
   });
 });
