@@ -9,6 +9,15 @@ declare namespace _ZoteroTypes {
     PluginPrefsMap: {
       "mcp.server.enabled": boolean;
       "mcp.server.port": number;
+      "ocr.enabled": boolean;
+      "ocr.provider": string;
+      "ocr.timeoutSeconds": number;
+      "ocr.maxFileSizeMB": number;
+      "ocr.deepseek.apiKey": string;
+      "ocr.deepseek.endpoint": string;
+      "ocr.deepseek.purpose": string;
+      "ocr.ocrmypdf.executable": string;
+      "ocr.ocrmypdf.languages": string;
     };
   }
 }
