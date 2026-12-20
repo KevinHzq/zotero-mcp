@@ -7,18 +7,29 @@ import { runSerializedWrite } from "../deferredNotifierCommitter";
 import {
   ToolError,
   coerceKeys,
+  doiInText,
   idsFromExtra,
   itemDoi,
+  isLibkeyPage,
+  libkeyPdfHrefs,
+  libkeyPdfLink,
+  libkeyUrl,
   normalizeDoi,
   resolveCollection,
   sourceFrontmatter,
   toolResult,
+  viewerApiProblem,
+  viewerFailure,
   yearOf,
   type CollectionInfo,
   type HarnessToolName,
 } from "./shapes";
 
 const PDF = "application/pdf";
+
+declare const IOUtils: any;
+declare const PathUtils: any;
+declare const Services: any;
 
 function libraryID(): number {
   return Zotero.Libraries.userLibraryID;
@@ -158,7 +169,7 @@ async function addByDoi(args: any) {
     pdf,
     message: pdf
       ? "Added, with an open-access PDF."
-      : "Added without a PDF: Zotero found no open-access PDF. A paywalled PDF has to be saved from the browser.",
+      : "Added without a PDF: Zotero found no open-access PDF. For a paywalled one, try fetch_pdf_via_libkey.",
   };
 }
 
@@ -265,6 +276,228 @@ async function getSourceFrontmatter(args: any) {
   };
 }
 
+/** How many of a fetched PDF's first pages must show the item's DOI. */
+const DOI_CHECK_PAGES = 3;
+
+/**
+ * How long the LibKey window waits for a PDF. Zotero's own default (60 s) is
+ * too short for an OpenAthens sign-in with Duo. Hermes waits 300 s for a tool.
+ */
+const LIBKEY_TIMEOUT_MS = 180_000;
+
+/**
+ * While the viewer for `url` is open, sends it past LibKey's format-choice
+ * page: LibKey shows that page unless a format was remembered in the last
+ * 24 hours, and its "Download PDF" button would open the system browser.
+ * Each format page is followed once. `skipped` says whether any was.
+ */
+function skipLibkeyFormatPage(url: string): { stop: () => void; skipped: () => boolean } {
+  // Each PDF link is followed once: if LibKey sends the viewer back to the
+  // format page, it waits for the person rather than reloading in a loop.
+  const followedLinks = new Set<string>();
+  let busy = false;
+  let stopped = false;
+  const check = async () => {
+    for (const win of Services.wm.getEnumerator("zotero:basicViewer")) {
+      if (win.viewerOriginalURI !== url) continue;
+      const browser = win.document.querySelector("browser");
+      const page = browser?.browsingContext?.currentWindowGlobal;
+      // The URL of the very document the actor will read, not the browser's,
+      // which can lag behind during a navigation.
+      const pageUrl = page?.documentURI?.spec ?? "";
+      if (!page || !isLibkeyPage(pageUrl)) continue;
+      // LibKey runs in a content process, out of the parent's DOM reach;
+      // Zotero's PageData actor serializes the page for us.
+      const html = await page.getActor("PageData").sendQuery("documentHTML");
+      if (stopped || browser.browsingContext?.currentWindowGlobal !== page || page.documentURI?.spec !== pageUrl) return;
+      const link = libkeyPdfHrefs(html)
+        .map((href) => libkeyPdfLink(pageUrl, href))
+        .find((l): l is string => l !== null);
+      if (!link || followedLinks.has(link)) continue;
+      const principal = page.documentPrincipal;
+      if (!principal || principal.isSystemPrincipal) continue;
+      ztoolkit.log(`[Harness] LibKey format page; loading ${link} in the viewer`);
+      // Loaded as a click on the LibKey page would be, with that page's
+      // principal, but in this viewer instead of the system browser.
+      browser.loadURI(Services.io.newURI(link), { triggeringPrincipal: principal });
+      followedLinks.add(link);
+      return;
+    }
+  };
+  const timer = setInterval(() => {
+    if (busy) return;
+    busy = true;
+    check()
+      .catch((error) => {
+        // Closing the viewer on success aborts a query in flight; that's no fault.
+        if (!stopped) ztoolkit.log(`[Harness] Watching the LibKey viewer failed: ${error}`, "warn");
+      })
+      .finally(() => {
+        busy = false;
+      });
+  }, 500);
+  return {
+    stop: () => {
+      stopped = true;
+      clearInterval(timer);
+    },
+    skipped: () => followedLinks.size > 0,
+  };
+}
+
+/** One LibKey window at a time; the wait for a sign-in can take minutes. */
+let libkeyTail: Promise<void> = Promise.resolve();
+
+function oneLibkeyFetchAtATime<T>(operation: () => Promise<T>): Promise<T> {
+  const run = libkeyTail.then(operation);
+  libkeyTail = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+}
+
+/** The item, its DOI and any PDF already on disk; throws if the item can't take a fetched PDF. */
+async function checkTarget(itemKey: unknown) {
+  const item = await itemByKey(itemKey);
+  if (!item.isRegularItem()) {
+    throw new ToolError(`${item.key} is an attachment or note, not a regular item.`, "not_regular_item");
+  }
+  const doi = itemDoi(field(item, "DOI"), field(item, "extra"));
+  if (!doi) {
+    throw new ToolError(`Item ${item.key} has no DOI, so LibKey can't look it up. Nothing was attached.`, "no_doi");
+  }
+  const existing = (await rankedPdfs(item)).find((p) => p.path !== null) ?? null;
+  return { item, doi, existing };
+}
+
+function alreadyHasPdf(item: any, doi: string, pdf: unknown) {
+  return {
+    itemKey: item.key,
+    doi,
+    status: "exists",
+    pdf,
+    message: "The item already has a PDF on this computer; nothing was fetched.",
+  };
+}
+
+/**
+ * Fetches a paywalled PDF through UBC's LibKey link in a visible Zotero
+ * window and attaches it to the existing item, so no second item is made.
+ * The window uses Zotero's own cookie store: the user signs in to
+ * OpenAthens, or clears a bot check, there when asked. Nothing stays
+ * attached unless the PDF's first pages show the item's DOI. Only the
+ * Zotero writes at the end hold the plugin's write queue.
+ */
+async function fetchPdfViaLibkey(args: any) {
+  const first = await checkTarget(args?.itemKey);
+  if (first.existing) return alreadyHasPdf(first.item, first.doi, first.existing);
+  const doi = first.doi;
+
+  const browserRequest = (Zotero as any).BrowserRequest;
+  const problem = viewerApiProblem(browserRequest?.downloadPDFViaViewer);
+  if (problem) {
+    throw new ToolError(`This Zotero can't fetch through LibKey: ${problem} Nothing was attached.`, "viewer_unavailable");
+  }
+
+  let formatPageSkipped = false;
+  const tmpPath = PathUtils.join(Zotero.getTempDirectory().path, `harness-libkey-${first.item.key}-${Date.now()}.pdf`);
+  try {
+    try {
+      // Opens a visible window and resolves once a PDF response arrives. The
+      // viewer reads its timeout from this pref synchronously when called, so
+      // it is raised only for that moment and other Zotero requests keep theirs.
+      const url = libkeyUrl(doi);
+      const savedTimeout = Zotero.Prefs.get("browserRequest.timeout");
+      let download: Promise<unknown>;
+      Zotero.Prefs.set("browserRequest.timeout", LIBKEY_TIMEOUT_MS);
+      try {
+        download = browserRequest.downloadPDFViaViewer(url, tmpPath);
+      } finally {
+        if (savedTimeout === undefined) Zotero.Prefs.clear("browserRequest.timeout");
+        else Zotero.Prefs.set("browserRequest.timeout", savedTimeout);
+      }
+      const watcher = skipLibkeyFormatPage(url);
+      try {
+        await download;
+      } finally {
+        watcher.stop();
+        formatPageSkipped = watcher.skipped();
+      }
+    } catch (error) {
+      const kind = viewerFailure(error);
+      if (kind === "timeout") {
+        throw new ToolError(
+          `No PDF arrived from LibKey for ${doi} within ${LIBKEY_TIMEOUT_MS / 1000} s ` +
+            `(sign-in not finished, a page waiting for a click, or no UBC access). Nothing was attached.`,
+          "timeout",
+        );
+      }
+      if (kind === "closed") {
+        throw new ToolError(
+          `The LibKey window was closed before a PDF arrived for ${doi}. Nothing was attached.`,
+          "window_closed",
+        );
+      }
+      throw new ToolError(
+        `Fetching ${doi} through LibKey failed: ${(error as any)?.message || String(error)}. Nothing was attached.`,
+        "fetch_failed",
+      );
+    }
+    const result = await runSerializedWrite(() => attachFetchedPdf(args?.itemKey, tmpPath));
+    return { ...result, formatPageSkipped };
+  } finally {
+    try {
+      await IOUtils.remove(tmpPath, { ignoreAbsent: true });
+    } catch (error) {
+      ztoolkit.log(`[Harness] Couldn't delete ${tmpPath}: ${error}`, "warn");
+    }
+  }
+}
+
+/** Imports the fetched file onto the item, keeping it only if it is a readable PDF that shows the DOI. */
+async function attachFetchedPdf(itemKey: unknown, tmpPath: string) {
+  // The wait can take minutes: the item may have been trashed, got a PDF or
+  // a new DOI meanwhile, so the PDF is checked against the item as it is now.
+  const { item, doi, existing } = await checkTarget(itemKey);
+  if (existing) return alreadyHasPdf(item, doi, existing);
+
+  const attachment = await (Zotero as any).Attachments.importFromFile({
+    file: tmpPath,
+    parentItemID: item.id,
+    fileBaseName: (Zotero as any).Attachments.getFileBaseNameFromItem(item),
+  });
+  const reject = async (code: string, why: string) => {
+    attachment.deleted = true;
+    await attachment.saveTx();
+    throw new ToolError(`${why} It was moved to the Zotero trash; nothing is attached.`, code);
+  };
+  if (attachment.attachmentContentType !== PDF) {
+    await reject("not_pdf", `What LibKey returned for ${doi} isn't a PDF (${attachment.attachmentContentType || "unknown type"}).`);
+  }
+  let text: string;
+  try {
+    text = (await (Zotero as any).PDFWorker.getFullText(attachment.id, DOI_CHECK_PAGES))?.text ?? "";
+  } catch (error) {
+    ztoolkit.log(`[Harness] Couldn't read the text of ${attachment.key}: ${error}`, "warn");
+    return await reject("unreadable", `The file LibKey returned for ${doi} couldn't be read as a PDF.`);
+  }
+  if (!doiInText(doi, text)) {
+    await reject(
+      "doi_mismatch",
+      `The PDF LibKey returned doesn't show ${doi} on its first ${DOI_CHECK_PAGES} pages, so it may be another paper.`,
+    );
+  }
+
+  return {
+    itemKey: item.key,
+    doi,
+    status: "attached",
+    pdf: { attachmentKey: attachment.key, path: attachment.getFilePath() },
+    message: "Fetched through LibKey and attached to the existing item.",
+  };
+}
+
 function libraryCollections(): CollectionInfo[] {
   const all = (Zotero.Collections.getByLibrary(libraryID(), true) as any[]).filter((c) => !c.deleted);
   const byID = new Map(all.map((c) => [c.id, c]));
@@ -318,6 +551,7 @@ const HANDLERS: Record<HarnessToolName, (args: any) => Promise<unknown>> = {
   get_pdf_path: getPdfPath,
   add_to_collection: (args) => runSerializedWrite(() => addToCollection(args)),
   get_source_frontmatter: getSourceFrontmatter,
+  fetch_pdf_via_libkey: (args) => oneLibkeyFetchAtATime(() => fetchPdfViaLibkey(args)),
 };
 
 /** Runs a harness tool; the MCP `tools/call` result, with `isError` set on failure. */
@@ -325,7 +559,9 @@ export async function callHarnessTool(name: HarnessToolName, args: unknown) {
   try {
     return toolResult(await HANDLERS[name](args ?? {}));
   } catch (error) {
-    if (error instanceof ToolError) return toolResult({ error: error.message }, true);
+    if (error instanceof ToolError) {
+      return toolResult({ error: error.message, ...(error.code ? { code: error.code } : {}) }, true);
+    }
     ztoolkit.log(`[Harness] ${name} failed: ${error}`, "error");
     return toolResult({ error: `Internal error in ${name}: ${error instanceof Error ? error.message : String(error)}` }, true);
   }

@@ -1,7 +1,7 @@
 {
   "name": "zotero-mcp-plugin",
   "type": "module",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Zotero MCP plugin trimmed to the research harness tools (fork of cookjohn/zotero-mcp)",
   "config": {
     "addonName": "Zotero MCP (research harness)",
