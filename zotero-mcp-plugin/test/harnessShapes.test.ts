@@ -28,7 +28,7 @@ describe("harness tool surface", function () {
   it("defines exactly the spec's tools", function () {
     expect(HARNESS_TOOL_DEFINITIONS.map((t) => t.name)).to.deep.equal([...HARNESS_TOOL_NAMES]);
     expect([...HARNESS_TOOL_NAMES].sort()).to.deep.equal(
-      ["add_by_doi", "add_to_collection", "get_item", "get_pdf_path", "get_source_frontmatter", "search_library"],
+      ["add_by_doi", "add_to_collection", "fetch_pdf_via_libkey", "get_item", "get_pdf_path", "get_source_frontmatter", "search_library"],
     );
   });
 

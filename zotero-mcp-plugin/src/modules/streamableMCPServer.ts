@@ -1258,7 +1258,7 @@ export class StreamableMCPServer {
   }
 
   /**
-   * Tools exposed to clients: the research harness's five, and nothing else.
+   * Tools exposed to clients: the research harness's seven, and nothing else.
    * Upstream's other tools, its write and semantic switches, and tools other
    * plugins register are all unreachable (see ./harness/shapes.ts).
    *

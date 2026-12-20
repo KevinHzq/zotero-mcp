@@ -13,6 +13,7 @@ export const HARNESS_TOOL_NAMES = [
   "get_pdf_path",
   "add_to_collection",
   "get_source_frontmatter",
+  "fetch_pdf_via_libkey",
 ] as const;
 
 export type HarnessToolName = (typeof HARNESS_TOOL_NAMES)[number];
@@ -22,7 +23,15 @@ export function isHarnessTool(name: unknown): name is HarnessToolName {
 }
 
 /** A failure the caller should see as a tool error (MCP `isError: true`), not a crash. */
-export class ToolError extends Error {}
+export class ToolError extends Error {
+  /** A stable name for the failure, e.g. `timeout`, so callers can tell failures apart without parsing the message. */
+  readonly code?: string;
+
+  constructor(message: string, code?: string) {
+    super(message);
+    this.code = code;
+  }
+}
 
 const readOnly = { annotations: { readOnlyHint: true } };
 
@@ -108,6 +117,22 @@ export const HARNESS_TOOL_DEFINITIONS = [
       "`frontmatter` holds zotero_key, doi, title, authors, year, journal and pdf, in the template's order. " +
       "Paste it as is, never retyping a field; add design and design_note after journal, and set pdf's version. " +
       "`filename` is the note's name, <firstauthor><year>-<zotero_key>.md. pdf.attachment_key is the PDF get_pdf_path returns.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        itemKey: { type: "string", description: "The regular item's 8-character key" },
+      },
+      required: ["itemKey"],
+    },
+  },
+  {
+    name: "fetch_pdf_via_libkey",
+    description:
+      "Fetch a paywalled PDF through UBC's LibKey link and attach it to an existing Zotero item, so no second item is made. " +
+      "Opens a visible Zotero window, where the user may need to sign in to OpenAthens or clear a bot check, and waits up to 3 minutes for a PDF. " +
+      "The PDF is kept only if the item's DOI appears on its first pages; otherwise it is moved to the trash. " +
+      "Returns `pdf` (attachmentKey, path) with status `attached`, or `exists` if the item already has a PDF; `formatPageSkipped` says whether LibKey's format-choice page was passed. " +
+      "Errors carry a `code`: no_doi, timeout, window_closed, fetch_failed, not_pdf, unreadable, doi_mismatch, viewer_unavailable, not_regular_item; nothing is attached after any of them.",
     inputSchema: {
       type: "object",
       properties: {
@@ -389,4 +414,122 @@ export function toolResult(value: unknown, isError = false) {
     content: [{ type: "text", text: JSON.stringify(value, null, 2) }],
     ...(isError ? { isError: true } : {}),
   };
+}
+
+// fetch_pdf_via_libkey helpers
+
+export const LIBKEY_LIBRARY_ID = 498;
+
+/** The libkey.io landing page for a DOI: each `/`-separated segment encoded, the slashes kept. */
+export function libkeyUrl(doi: string): string {
+  const path = doi
+    .split("/")
+    .map((segment) => encodeURIComponent(segment))
+    .join("/");
+  return `https://libkey.io/libraries/${LIBKEY_LIBRARY_ID}/${path}`;
+}
+
+/** Whether `pageUrl` is a LibKey page of our library. */
+export function isLibkeyPage(pageUrl: string): boolean {
+  try {
+    const page = new URL(pageUrl);
+    return page.origin === "https://libkey.io" && page.pathname.startsWith(`/libraries/${LIBKEY_LIBRARY_ID}/`);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The address behind the "Download PDF" button of LibKey's format-choice page,
+ * or null if `pageUrl` isn't that page or the link isn't there yet. The button
+ * opens a new window (target=_blank), which Zotero's viewer hands to the
+ * system browser, so the tool loads this address in the viewer instead.
+ */
+export function libkeyPdfLink(pageUrl: string, href: string | null | undefined): string | null {
+  if (!isLibkeyPage(pageUrl) || !href) return null;
+  const page = new URL(pageUrl);
+  const pdfPath = new RegExp(`^/libraries/${LIBKEY_LIBRARY_ID}/articles/\\d+/full-text-file$`);
+  // The PDF address itself is no format page: a "#" there must not loop back to it.
+  if (pdfPath.test(page.pathname)) return null;
+  let link: URL;
+  try {
+    link = new URL(href, page.href);
+  } catch {
+    return null;
+  }
+  // Rebuilt from the path alone: no credentials, query or fragment carried over.
+  return link.origin === "https://libkey.io" && pdfPath.test(link.pathname) ? `https://libkey.io${link.pathname}` : null;
+}
+
+/**
+ * The hrefs of the format page's "Download PDF" buttons (`a.article-pdf-option`),
+ * in page order, found in the page's serialized HTML. The viewer runs LibKey in
+ * a content process, so the tool reads the page as HTML through Zotero's
+ * PageData actor rather than as a DOM. Check each with libkeyPdfLink.
+ */
+export function libkeyPdfHrefs(html: string | null | undefined): string[] {
+  if (!html) return [];
+  const visible = html.replace(/<!--[\s\S]*?-->/g, "").replace(/<(script|style|template|noscript)\b[\s\S]*?<\/\1\s*>/gi, "");
+  const hrefs: string[] = [];
+  for (const tag of visible.match(/<a(?=[\s/>])(?:[^>"']|"[^"]*"|'[^']*')*>/gi) ?? []) {
+    const attrs = new Map<string, string>();
+    for (const m of tag.matchAll(/\s([^\s=>"'/]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) {
+      const name = m[1].toLowerCase();
+      if (!attrs.has(name)) attrs.set(name, (m[2] ?? m[3]).replace(/&amp;/g, "&"));
+    }
+    if ((attrs.get("class") ?? "").split(/\s+/).includes("article-pdf-option") && attrs.get("href")) {
+      hrefs.push(attrs.get("href")!);
+    }
+  }
+  return hrefs;
+}
+
+/** PDF text renders some hyphens as Unicode look-alikes, and hides zero-width characters. */
+const DOI_TEXT_HYPHENS = /[\u2010\u2011\u2012\u2013\u2014\u2212]/g;
+const DOI_TEXT_INVISIBLES = /[\u00ad\u200b\u200c\u200d\ufeff]/g;
+
+/** Between two characters of a DOI, PDF text may break the line, add spaces, or hyphenate at a line end. */
+const DOI_TEXT_GAP = "(?:\\s+|-[^\\S\\r\\n]*[\\r\\n]\\s*)?";
+
+/**
+ * Whether a DOI appears in text extracted from a PDF: case-insensitive, with
+ * Unicode hyphens folded to "-", zero-width characters dropped, and line
+ * breaks, spaces or a line-end hyphenation ("drug-\npo") allowed inside it.
+ * No digit may come right before it, nor a letter or digit right after, so
+ * 10.1000/abc doesn't match 10.1000/abc1.
+ */
+export function doiInText(doi: string, text: string): boolean {
+  if (!doi) return false;
+  const normalised = text.replace(DOI_TEXT_HYPHENS, "-").replace(DOI_TEXT_INVISIBLES, "");
+  const body = [...doi].map((c) => c.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join(DOI_TEXT_GAP);
+  return new RegExp(`(?<!\\d)${body}(?![\\p{L}\\d])`, "iu").test(normalised);
+}
+
+/**
+ * Why Zotero's `BrowserRequest.downloadPDFViaViewer(url, path, options)`, an
+ * internal function this tool relies on, can't be used, or null if it can.
+ * Zotero 10.0.10 defines it with three parameters.
+ */
+export function viewerApiProblem(fn: unknown): string | null {
+  if (typeof fn !== "function") return "Zotero.BrowserRequest.downloadPDFViaViewer is missing.";
+  if (fn.length < 2) {
+    return `Zotero.BrowserRequest.downloadPDFViaViewer takes ${fn.length} parameter(s), not (url, path); its signature changed.`;
+  }
+  return null;
+}
+
+export type ViewerFailure = "timeout" | "closed" | "other";
+
+/** Classifies a BrowserRequest.downloadPDFViaViewer rejection from Zotero 10's viewer. */
+export function viewerFailure(error: unknown): ViewerFailure {
+  let message: string;
+  if (typeof error === "object" && error !== null) {
+    const { message: candidate } = error as { message?: unknown };
+    message = typeof candidate === "string" ? candidate : String(error);
+  } else {
+    message = String(error);
+  }
+  if (/timed out/i.test(message)) return "timeout";
+  if (/closed the viewer/i.test(message)) return "closed";
+  return "other";
 }
